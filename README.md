@@ -14,7 +14,8 @@ The extension works only in Nemo's large icon views. It leaves list, compact, an
 - Runs only for folders currently presented by Nemo.
 - Activates only at the configured icon-view zoom level.
 - Uses two isolated, asynchronous worker processes by default.
-- Reloads the containing Nemo view once when its generation queue finishes.
+- Rechecks visible folders on each new qualifying view.
+- Reloads the containing Nemo view only when the queue detects changed covers.
 - Caches generated PNGs and automatically detects relevant changes.
 - Never replaces a manually chosen custom icon.
 - Supports local filesystems and locally mounted network shares.
@@ -98,7 +99,7 @@ nemo-folder-thumbnails doctor
 
 There is no context-menu command to run. Open a containing folder in Nemo and select icon view at `large`, `larger`, or `largest` zoom. Covers are generated for the folders in that listing.
 
-The first visit may take several seconds on a NAS or in a folder with many entries. Later visits normally use the cache. When the generation queue drains, the extension automatically reloads each affected Nemo window once so all new covers appear together.
+The first visit may take several seconds on a NAS or in a folder with many entries. Each later visit rechecks the visible folders, but normally produces fast cache hits. When a queue detects one or more changed covers, the extension reloads each affected Nemo window once after the queue drains. An unchanged queue does not reload the view.
 
 A folder remains generic when it has no decodable image or supported video within the configured search depth. PDFs and application files are not used as cover sources.
 
@@ -212,7 +213,7 @@ Gio.Subprocess runs a bounded worker outside Nemo
 Extension sets metadata::custom-icon and refreshes Nemo
 ```
 
-Refreshes are batched rather than emitted for every icon. A short drain debounce lets Nemo finish enumerating the current listing, then one `NemoWindow::reload` action repaints the containing folder. A ten-second suppression window prevents that extension-triggered reload from starting an identical queue again.
+Refreshes are batched rather than emitted for every icon. A short drain debounce lets Nemo finish enumerating the current listing. If any worker rendered, added, or removed a cover, one `NemoWindow::reload` action repaints the containing folder after the queue drains. A queue made entirely of unchanged cache hits does not reload Nemo. A ten-second suppression window prevents an extension-triggered reload from starting an identical queue again; genuine navigation into the folder clears that guard and always starts a fresh check.
 
 Nemo embeds Python in its GTK/GLib process. Pillow image decoding and FFmpeg frame extraction are deliberately isolated in `/usr/bin/python3` child processes. Those processes are launched and reaped through `Gio.Subprocess`, so neither decoding nor process waiting blocks Nemo's main loop.
 

@@ -34,6 +34,7 @@ PLUGIN_DESCRIPTION = "Show image previews on folders in Nemo's large icon view"
 # find windows registered by LocationWidgetProvider, including across a reload.
 _LOCATION_WINDOWS: dict[str, dict[int, weakref.ReferenceType[Any]]] = {}
 _RELOAD_SUPPRESS_UNTIL: dict[Path, float] = {}
+_LAST_CHECKED: dict[Path, float] = {}
 
 if os.environ.get("NEMO_FOLDER_THUMBNAILS_DEBUG"):
     debug_handler = logging.StreamHandler()
@@ -103,7 +104,7 @@ class FolderThumbnailExtension(
         self._pending: set[Path] = set()
         self._queue: deque[tuple[Path, str]] = deque()
         self._running: dict[Path, tuple[Gio.Subprocess, int]] = {}
-        self._last_checked: dict[Path, float] = {}
+        self._last_checked = _LAST_CHECKED
         self._batch_folders: set[Path] = set()
         self._dirty_parents: set[Path] = set()
         self._suppress_until = _RELOAD_SUPPRESS_UNTIL
@@ -124,6 +125,16 @@ class FolderThumbnailExtension(
         """
 
         location_uri = Gio.File.new_for_uri(uri).get_uri()
+        location_path = Gio.File.new_for_uri(location_uri).get_path()
+        if location_path:
+            viewed_folder = Path(location_path)
+            # A real navigation starts a fresh check, even if it happens during
+            # the short guard used for our own automatic reload.  Nemo does not
+            # recreate location widgets when a window merely emits "reload".
+            self._suppress_until.pop(viewed_folder, None)
+            for checked_folder in tuple(self._last_checked):
+                if checked_folder.parent == viewed_folder:
+                    self._last_checked.pop(checked_folder, None)
         widget = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 0)
         widget.set_no_show_all(True)
         token = id(widget)
@@ -133,6 +144,7 @@ class FolderThumbnailExtension(
         widget.connect(
             "destroy", self._location_widget_destroyed, location_uri, token
         )
+        LOGGER.debug("registered Nemo view for %s", location_uri)
         return widget
 
     def _location_widget_destroyed(
@@ -322,7 +334,14 @@ class FolderThumbnailExtension(
 
         desired_uri = outcome.icon_path.resolve().as_uri() if outcome.icon_path else None
         if desired_uri == current_icon:
-            LOGGER.debug("icon already current for %s", folder)
+            if outcome.rendered:
+                # Cache files keep a stable URI, even when a changed source
+                # causes their PNG contents to be atomically replaced.  Nemo
+                # therefore needs one view reload to discard its image cache.
+                LOGGER.debug("thumbnail content changed for %s", folder)
+                self._dirty_parents.add(folder.parent)
+            else:
+                LOGGER.debug("icon already current for %s", folder)
             return GLib.SOURCE_REMOVE
         if desired_uri or current_is_ours:
             if _set_custom_icon(folder, desired_uri):

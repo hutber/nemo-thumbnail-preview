@@ -1,12 +1,14 @@
 # Nemo Folder Thumbnails
 
-Automatically show photo previews on folder icons in [Nemo](https://github.com/linuxmint/nemo), the Cinnamon file manager.
+Automatically show image and video previews on folder icons in [Nemo](https://github.com/linuxmint/nemo), the Cinnamon file manager.
 
 The extension works only in Nemo's large icon views. It leaves list, compact, and small-icon views untouched, preserves manually selected custom icons, supports mounted NAS folders, and performs image decoding outside Nemo so the file manager remains responsive.
 
 ## Features
 
 - Generates a folder-shaped cover containing up to four images.
+- Uses camera `.THM` sidecars or extracts representative video frames with `ffmpeg`.
+- Marks every video tile with a high-contrast play badge.
 - Prefers `cover`, `folder`, `front`, `poster`, `preview`, or `thumbnail` images.
 - Searches the folder and one subfolder level by default.
 - Runs only for folders currently presented by Nemo.
@@ -35,6 +37,7 @@ When a cover is hidden, its cached PNG is retained. Returning to a qualifying ic
 - Python 3
 - PyGObject with the Nemo 3.0 introspection bindings
 - Pillow
+- FFmpeg for videos without camera-generated thumbnails
 
 The extension has been tested with Nemo 6.4.5, nemo-python 6.4.0, Python 3.13, and Pillow 11.3.
 
@@ -45,10 +48,10 @@ The extension has been tested with Nemo 6.4.5, nemo-python 6.4.0, Python 3.13, a
 Ubuntu, Linux Mint, and Debian-based distributions:
 
 ```bash
-sudo apt install nemo-python python3-pil python3-gi gir1.2-nemo-3.0
+sudo apt install nemo-python python3-pil python3-gi gir1.2-nemo-3.0 ffmpeg
 ```
 
-Package names vary on other distributions. Install their equivalents for Nemo's Python extension loader, PyGObject, and Pillow.
+Package names vary on other distributions. Install their equivalents for Nemo's Python extension loader, PyGObject, Pillow, and FFmpeg.
 
 ### 2. Download the repository
 
@@ -96,9 +99,9 @@ There is no context-menu command to run. Open a containing folder in Nemo and se
 
 The first visit may take several seconds on a NAS or in a folder with many entries. Later visits normally use the cache. Press <kbd>Ctrl</kbd>+<kbd>R</kbd> if Nemo has not repainted a newly generated icon.
 
-A folder remains generic when it has no decodable image within the configured search depth. Videos, PDFs, and application files are not used as cover sources.
+A folder remains generic when it has no decodable image or supported video within the configured search depth. PDFs and application files are not used as cover sources.
 
-## Image selection
+## Media selection
 
 The following filename stems are treated as explicit covers, in priority order:
 
@@ -106,7 +109,7 @@ The following filename stems are treated as explicit covers, in priority order:
 cover, folder, front, poster, preview, thumbnail
 ```
 
-For example, `cover.jpg` or `Folder.PNG` is used alone. Without a named cover, the extension selects up to four recent camera-style filenames and adds representative fallbacks. Hidden files and symbolic links are ignored.
+For example, `cover.jpg`, `Folder.PNG`, or `poster.mp4` is used alone. Without a named cover, the extension selects up to four recent camera-style filenames and adds representative fallbacks. Hidden files and symbolic links are ignored.
 
 Candidate filename extensions include:
 
@@ -115,6 +118,14 @@ avif bmp gif heic heif jpe jpeg jfif jpg jxl png tif tiff webp
 ```
 
 Actual decoding support depends on the codecs enabled in the installed Pillow build. Unreadable or unsupported images are skipped.
+
+Supported video filename extensions include:
+
+```text
+3g2 3gp avi flv m2ts m4v mkv mov mp4 mpeg mpg mts ogv ts webm wmv
+```
+
+When a video has a same-stem `.THM` file, such as `GX010001.MP4` and `GX010001.THM`, the camera thumbnail is used immediately. Otherwise FFmpeg seeks to five seconds and extracts a scaled frame. Very short clips fall back to a frame near the beginning. Every video tile receives a play badge so it remains distinguishable from a photo in mixed montages. Unreadable videos are skipped.
 
 ## Configuration
 
@@ -133,7 +144,10 @@ cp config.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/nemo-folder-thumbnails
 | `recursive_depth` | `1` | Subfolder levels searched; `0` means immediate files only. |
 | `minimum_zoom_level` | `4` | Smallest Nemo icon zoom that enables covers. |
 | `workers` | `2` | Maximum simultaneous renderer processes. |
+| `video_seek_seconds` | `5.0` | Preferred timestamp for FFmpeg frame extraction. |
+| `video_timeout_seconds` | `30` | Per-attempt FFmpeg timeout. |
 | `extensions` | built-in list | Candidate image extensions, including the leading dots. |
+| `video_extensions` | built-in list | Candidate video extensions, including the leading dots. |
 | `cover_names` | built-in list | Filename stems treated as explicit covers. |
 | `cache_dir` | XDG cache path | Optional custom cache location. |
 
@@ -189,7 +203,7 @@ InfoProvider checks containing-folder view and zoom
         ▼
 Gio.Subprocess runs a bounded worker outside Nemo
         │
-        ├── scans for candidate images
+        ├── scans for candidate images and videos
         ├── checks the JSON cache fingerprint
         └── renders a transparent PNG when stale
         │
@@ -197,7 +211,7 @@ Gio.Subprocess runs a bounded worker outside Nemo
 Extension sets metadata::custom-icon and refreshes Nemo
 ```
 
-Nemo embeds Python in its GTK/GLib process. Pillow image decoding is deliberately isolated in `/usr/bin/python3` child processes. Those processes are launched and reaped through `Gio.Subprocess`, so neither decoding nor process waiting blocks Nemo's main loop.
+Nemo embeds Python in its GTK/GLib process. Pillow image decoding and FFmpeg frame extraction are deliberately isolated in `/usr/bin/python3` child processes. Those processes are launched and reaped through `Gio.Subprocess`, so neither decoding nor process waiting blocks Nemo's main loop.
 
 The cache lives at `${XDG_CACHE_HOME:-~/.cache}/nemo-folder-thumbnails`. Every PNG has a JSON sidecar containing directory mtimes, candidate image size/mtime information, render settings, and the source folder. Cache files are replaced atomically so Nemo cannot observe a half-written image.
 
@@ -220,7 +234,8 @@ Confirm that `nemo-python` is installed, run `./install.sh` again, and fully res
 Check that:
 
 - The containing folder is in icon view at or above `minimum_zoom_level`.
-- A supported, decodable image exists within `recursive_depth`.
+- A supported, decodable image or video exists within `recursive_depth`.
+- FFmpeg is installed when a video has no matching `.THM` sidecar.
 - The folder does not already have a manual custom icon.
 - The mounted drive is readable.
 
@@ -289,7 +304,7 @@ The uninstaller first clears plugin-owned icons for reachable folders, then remo
 
 ## Privacy
 
-All scanning and rendering happens locally. The extension makes no network requests. Images on a network share are read only through the share already mounted by the user.
+All scanning and rendering happens locally. The extension makes no network requests. Images and videos on a network share are read only through the share already mounted by the user.
 
 ## License
 

@@ -11,8 +11,9 @@ from PIL import Image
 
 from nemo_folder_thumbnails.core import (
     Config,
+    _make_montage,
     cache_paths,
-    discover_images,
+    discover_media,
     ensure_folder_thumbnail,
     owns_icon,
 )
@@ -61,7 +62,7 @@ class ThumbnailTests(unittest.TestCase):
     def test_named_cover_is_used_alone(self) -> None:
         cover = self.image("cover.jpg", (12, 34, 56))
         self.image("IMG_20240101_120000.jpg", (200, 100, 50))
-        candidates, _ = discover_images(self.folder, self.config)
+        candidates, _ = discover_media(self.folder, self.config)
         self.assertEqual(cover, candidates[0].path)
         self.assertTrue(candidates[0].named_cover)
 
@@ -79,10 +80,40 @@ class ThumbnailTests(unittest.TestCase):
         Image.new("RGB", (100, 100), (10, 20, 30)).save(nested_image)
         Image.new("RGB", (100, 100), (30, 20, 10)).save(too_deep / "ignored.jpg")
 
-        candidates, _ = discover_images(self.folder, self.config)
+        candidates, _ = discover_media(self.folder, self.config)
         paths = {candidate.path for candidate in candidates}
         self.assertIn(nested_image, paths)
         self.assertNotIn(too_deep / "ignored.jpg", paths)
+
+    def test_video_uses_matching_camera_thumbnail(self) -> None:
+        video = self.folder / "GX010001.MP4"
+        camera_thumbnail = self.folder / "GX010001.THM"
+        video.write_bytes(b"not decoded because a sidecar exists")
+        Image.new("RGB", (160, 120), (40, 80, 120)).save(
+            camera_thumbnail, format="JPEG"
+        )
+
+        candidates, _ = discover_media(self.folder, self.config)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("video", candidates[0].media_type)
+        self.assertEqual(camera_thumbnail, candidates[0].preview_path)
+
+        outcome = ensure_folder_thumbnail(self.folder, self.config)
+        self.assertTrue(outcome.rendered)
+        self.assertEqual(1, outcome.source_count)
+        _, state_path = cache_paths(self.folder, self.config)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual([str(video)], state["rendered_sources"])
+
+    def test_video_tile_has_play_badge(self) -> None:
+        source = Image.new("RGBA", (200, 100), (40, 80, 120, 255))
+        photo_montage = _make_montage([(source, False)], 200, 100)
+        video_montage = _make_montage([(source, True)], 200, 100)
+
+        # The badge occupies the lower-right corner; a photo keeps the source
+        # pixel while a video receives the dark translucent play-button layer.
+        self.assertEqual((40, 80, 120, 255), photo_montage.getpixel((180, 80)))
+        self.assertNotEqual(photo_montage.getpixel((180, 80)), video_montage.getpixel((180, 80)))
 
     def test_icon_ownership_is_limited_to_cache(self) -> None:
         icon_path, _ = cache_paths(self.folder, self.config)

@@ -8,21 +8,24 @@ to unit test without running a file manager.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 from collections import deque
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote, urlparse
 
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 3
 
-DEFAULT_EXTENSIONS = (
+DEFAULT_IMAGE_EXTENSIONS = (
     ".avif",
     ".bmp",
     ".gif",
@@ -38,6 +41,29 @@ DEFAULT_EXTENSIONS = (
     ".tiff",
     ".webp",
 )
+
+DEFAULT_VIDEO_EXTENSIONS = (
+    ".3g2",
+    ".3gp",
+    ".avi",
+    ".flv",
+    ".m2ts",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".mts",
+    ".ogv",
+    ".ts",
+    ".webm",
+    ".wmv",
+)
+
+# GoPro and several other cameras place a small JPEG beside each video using
+# the same filename stem and a .THM extension.
+VIDEO_THUMBNAIL_EXTENSIONS = frozenset({".thm"})
 
 DEFAULT_COVER_NAMES = (
     "cover",
@@ -59,7 +85,10 @@ class Config:
     recursive_depth: int = 1
     minimum_zoom_level: int = 4
     workers: int = 2
-    extensions: tuple[str, ...] = DEFAULT_EXTENSIONS
+    video_seek_seconds: float = 5.0
+    video_timeout_seconds: int = 30
+    extensions: tuple[str, ...] = DEFAULT_IMAGE_EXTENSIONS
+    video_extensions: tuple[str, ...] = DEFAULT_VIDEO_EXTENSIONS
     cover_names: tuple[str, ...] = DEFAULT_COVER_NAMES
     cache_dir: Path = Path(
         os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
@@ -72,7 +101,13 @@ class Config:
         allowed = {field.name for field in fields(cls)}
         clean = {key: value for key, value in values.items() if key in allowed}
 
-        for key in ("icon_size", "max_images", "max_scan_entries", "workers"):
+        for key in (
+            "icon_size",
+            "max_images",
+            "max_scan_entries",
+            "workers",
+            "video_timeout_seconds",
+        ):
             if key in clean:
                 clean[key] = max(1, int(clean[key]))
 
@@ -80,11 +115,16 @@ class Config:
             clean["minimum_zoom_level"] = min(6, max(0, int(clean["minimum_zoom_level"])))
         if "recursive_depth" in clean:
             clean["recursive_depth"] = min(5, max(0, int(clean["recursive_depth"])))
-        if "extensions" in clean:
-            clean["extensions"] = tuple(
-                value.lower() if str(value).startswith(".") else f".{str(value).lower()}"
-                for value in clean["extensions"]
-            )
+        if "video_seek_seconds" in clean:
+            clean["video_seek_seconds"] = max(0.0, float(clean["video_seek_seconds"]))
+        for key in ("extensions", "video_extensions"):
+            if key in clean:
+                clean[key] = tuple(
+                    value.lower()
+                    if str(value).startswith(".")
+                    else f".{str(value).lower()}"
+                    for value in clean[key]
+                )
         if "cover_names" in clean:
             clean["cover_names"] = tuple(str(value).casefold() for value in clean["cover_names"])
         if "cache_dir" in clean:
@@ -94,13 +134,17 @@ class Config:
 
 
 @dataclass(frozen=True)
-class ImageCandidate:
-    """A possible source image plus the metadata used for cache invalidation."""
+class MediaCandidate:
+    """A possible image/video source and its cache-invalidation metadata."""
 
     path: Path
     size: int
     mtime_ns: int
+    media_type: str = "image"
     named_cover: bool = False
+    preview_path: Path | None = None
+    preview_size: int | None = None
+    preview_mtime_ns: int | None = None
 
     def fingerprint(self, folder: Path) -> dict[str, Any]:
         """Return a stable, JSON-serializable identity relative to *folder*."""
@@ -109,12 +153,24 @@ class ImageCandidate:
             name = str(self.path.relative_to(folder))
         except ValueError:
             name = str(self.path)
-        return {
+        value = {
             "name": name,
             "size": self.size,
             "mtime_ns": self.mtime_ns,
+            "media_type": self.media_type,
             "named_cover": self.named_cover,
         }
+        if self.preview_path:
+            try:
+                preview_name = str(self.preview_path.relative_to(folder))
+            except ValueError:
+                preview_name = str(self.preview_path)
+            value["preview"] = {
+                "name": preview_name,
+                "size": self.preview_size,
+                "mtime_ns": self.preview_mtime_ns,
+            }
+        return value
 
 
 @dataclass(frozen=True)
@@ -199,8 +255,8 @@ def _capture_date_key(path: Path) -> tuple[int, tuple[Any, ...]]:
 
 
 def _representative_candidates(
-    entries: list[ImageCandidate], count: int
-) -> list[ImageCandidate]:
+    entries: list[MediaCandidate], count: int
+) -> list[MediaCandidate]:
     """Choose recent images plus fallbacks spread through the collection."""
 
     if len(entries) <= count:
@@ -229,19 +285,23 @@ def _representative_candidates(
     return chosen[:count]
 
 
-def discover_images(
+def discover_media(
     folder: Path, config: Config
-) -> tuple[list[ImageCandidate], list[dict[str, Any]]]:
-    """Find bounded-depth image candidates and directory cache fingerprints.
+) -> tuple[list[MediaCandidate], list[dict[str, Any]]]:
+    """Find bounded-depth media candidates and directory cache fingerprints.
 
     The breadth-first queue makes direct child images win over deeper images.
     Both depth and entry count are capped so a large NAS tree cannot turn one
     visible folder into an unbounded scan.
     """
 
-    allowed = frozenset(extension.casefold() for extension in config.extensions)
+    allowed_images = frozenset(extension.casefold() for extension in config.extensions)
+    allowed_videos = frozenset(
+        extension.casefold() for extension in config.video_extensions
+    )
     cover_order = {name.casefold(): index for index, name in enumerate(config.cover_names)}
-    entries: list[ImageCandidate] = []
+    entries: list[MediaCandidate] = []
+    video_thumbnails: dict[tuple[Path, str], tuple[Path, int, int]] = {}
     directory_states: list[dict[str, Any]] = []
     directories: deque[tuple[Path, int]] = deque([(folder, 0)])
     scanned_entries = 0
@@ -279,19 +339,48 @@ def discover_images(
                 if not entry.is_file(follow_symlinks=False):
                     continue
                 path = Path(entry.path)
-                if path.suffix.casefold() not in allowed:
+                suffix = path.suffix.casefold()
+                if suffix not in (
+                    allowed_images | allowed_videos | VIDEO_THUMBNAIL_EXTENSIONS
+                ):
                     continue
                 stat_result = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
+
+            if suffix in VIDEO_THUMBNAIL_EXTENSIONS:
+                video_thumbnails[(path.parent, path.stem.casefold())] = (
+                    path,
+                    stat_result.st_size,
+                    stat_result.st_mtime_ns,
+                )
+                continue
             entries.append(
-                ImageCandidate(
+                MediaCandidate(
                     path=path,
                     size=stat_result.st_size,
                     mtime_ns=stat_result.st_mtime_ns,
+                    media_type="video" if suffix in allowed_videos else "image",
                     named_cover=path.stem.casefold() in cover_order,
                 )
             )
+
+    # Attach camera-generated preview files to their videos without adding a
+    # duplicate montage tile for the .THM file itself.
+    entries = [
+        replace(
+            item,
+            preview_path=video_thumbnails[(item.path.parent, item.path.stem.casefold())][0],
+            preview_size=video_thumbnails[(item.path.parent, item.path.stem.casefold())][1],
+            preview_mtime_ns=video_thumbnails[
+                (item.path.parent, item.path.stem.casefold())
+            ][2],
+        )
+        if item.media_type == "video"
+        and (item.path.parent, item.path.stem.casefold()) in video_thumbnails
+        else item
+        for item in entries
+    ]
 
     named = sorted(
         (item for item in entries if item.named_cover),
@@ -318,6 +407,86 @@ def _load_image(path: Path, maximum_edge: int):
         return oriented.convert("RGBA")
 
 
+def _load_video_frame(path: Path, maximum_edge: int, config: Config):
+    """Extract a scaled representative frame with ffmpeg.
+
+    Input seeking happens before decoding, which is important for multi-gigabyte
+    videos on network mounts.  A near-start fallback handles very short clips.
+    """
+
+    from PIL import Image
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise OSError("ffmpeg is required to extract video frames")
+
+    seek_points = [config.video_seek_seconds]
+    if config.video_seek_seconds > 0.25:
+        seek_points.append(0.25)
+    last_error = "ffmpeg produced no frame"
+
+    for seek_seconds in seek_points:
+        command = [
+            ffmpeg,
+            "-nostdin",
+            "-v",
+            "error",
+            "-ss",
+            str(seek_seconds),
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            (
+                f"scale={maximum_edge}:{maximum_edge}:"
+                "force_original_aspect_ratio=decrease"
+            ),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                timeout=config.video_timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as error:
+            last_error = f"ffmpeg timed out after {config.video_timeout_seconds}s"
+            continue
+
+        if completed.returncode == 0 and completed.stdout:
+            try:
+                with Image.open(io.BytesIO(completed.stdout)) as frame:
+                    return frame.convert("RGBA")
+            except OSError as error:
+                last_error = str(error)
+                continue
+        last_error = completed.stderr.decode("utf-8", errors="replace").strip()
+
+    raise OSError(last_error or "ffmpeg could not extract a video frame")
+
+
+def _load_media(candidate: MediaCandidate, maximum_edge: int, config: Config):
+    """Load an image, a camera sidecar, or an extracted video frame."""
+
+    if candidate.preview_path:
+        try:
+            return _load_image(candidate.preview_path, maximum_edge)
+        except (OSError, ValueError):
+            # A corrupt sidecar should not prevent ffmpeg from trying the video.
+            pass
+    if candidate.media_type == "video":
+        return _load_video_frame(candidate.path, maximum_edge, config)
+    return _load_image(candidate.path, maximum_edge)
+
+
 def _fit_image(image, size: tuple[int, int]):
     """Crop an image to fill a montage cell without changing its aspect ratio."""
 
@@ -331,15 +500,61 @@ def _fit_image(image, size: tuple[int, int]):
     )
 
 
-def _make_montage(images: list[Any], width: int, height: int):
-    """Arrange one to four already-decoded images into a compact panel."""
+def _draw_video_badge(image, bounds: tuple[int, int, int, int]) -> None:
+    """Overlay a translucent play badge inside one montage tile."""
+
+    from PIL import Image, ImageDraw
+
+    left, top, right, bottom = bounds
+    tile_width = right - left
+    tile_height = bottom - top
+    diameter = max(22, min(tile_width, tile_height) // 4)
+    margin = max(4, min(tile_width, tile_height) // 30)
+    badge_right = right - margin
+    badge_bottom = bottom - margin
+    badge_left = badge_right - diameter
+    badge_top = badge_bottom - diameter
+
+    # Draw on a separate layer so the translucent black circle blends with the
+    # frame instead of replacing its alpha channel.
+    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    outline_width = max(2, diameter // 24)
+    draw.ellipse(
+        (badge_left, badge_top, badge_right, badge_bottom),
+        fill=(0, 0, 0, 165),
+        outline=(255, 255, 255, 235),
+        width=outline_width,
+    )
+
+    center_x = (badge_left + badge_right) / 2
+    center_y = (badge_top + badge_bottom) / 2
+    triangle_half_height = diameter * 0.23
+    triangle_left = center_x - diameter * 0.10
+    triangle_right = center_x + diameter * 0.19
+    draw.polygon(
+        [
+            (round(triangle_left), round(center_y - triangle_half_height)),
+            (round(triangle_left), round(center_y + triangle_half_height)),
+            (round(triangle_right), round(center_y)),
+        ],
+        fill=(255, 255, 255, 245),
+    )
+    image.alpha_composite(layer)
+
+
+def _make_montage(media: list[tuple[Any, bool]], width: int, height: int):
+    """Arrange decoded media into a panel and mark each video with a play badge."""
 
     from PIL import Image, ImageDraw
 
     montage = Image.new("RGBA", (width, height), (26, 31, 40, 255))
-    count = len(images)
+    count = len(media)
     if count == 1:
-        montage.alpha_composite(_fit_image(images[0], (width, height)))
+        source, is_video = media[0]
+        montage.alpha_composite(_fit_image(source, (width, height)))
+        if is_video:
+            _draw_video_badge(montage, (0, 0, width, height))
         return montage
 
     columns = 2
@@ -350,18 +565,22 @@ def _make_montage(images: list[Any], width: int, height: int):
     draw = ImageDraw.Draw(montage)
     draw.rectangle((0, 0, width, height), fill=(28, 34, 45, 255))
 
-    for index, image in enumerate(images):
+    for index, (source, is_video) in enumerate(media):
         row, column = divmod(index, columns)
         left = column * (cell_width + gap)
         top = row * (cell_height + gap)
         right = width if column == columns - 1 else left + cell_width
         bottom = height if row == rows - 1 else top + cell_height
-        montage.alpha_composite(_fit_image(image, (right - left, bottom - top)), (left, top))
+        montage.alpha_composite(
+            _fit_image(source, (right - left, bottom - top)), (left, top)
+        )
+        if is_video:
+            _draw_video_badge(montage, (left, top, right, bottom))
     return montage
 
 
 def render_folder_icon(
-    candidates: Iterable[ImageCandidate], output_path: Path, config: Config
+    candidates: Iterable[MediaCandidate], output_path: Path, config: Config
 ) -> list[Path]:
     """Render a transparent folder-shaped PNG and return sources actually used.
 
@@ -372,13 +591,13 @@ def render_folder_icon(
     from PIL import Image, ImageDraw, ImageFilter
 
     candidate_list = list(candidates)
-    loaded: list[tuple[Path, Any]] = []
+    loaded: list[tuple[MediaCandidate, Any]] = []
 
     named_candidates = [candidate for candidate in candidate_list if candidate.named_cover]
     for candidate in named_candidates:
         try:
             loaded = [
-                (candidate.path, _load_image(candidate.path, config.icon_size * 2))
+                (candidate, _load_media(candidate, config.icon_size * 2, config))
             ]
             break
         except (OSError, ValueError):
@@ -390,7 +609,7 @@ def render_folder_icon(
                 continue
             try:
                 loaded.append(
-                    (candidate.path, _load_image(candidate.path, config.icon_size * 2))
+                    (candidate, _load_media(candidate, config.icon_size * 2, config))
                 )
             except (OSError, ValueError):
                 continue
@@ -444,7 +663,14 @@ def render_folder_icon(
     preview_rect = box((49, 155, 463, 451))
     preview_width = preview_rect[2] - preview_rect[0]
     preview_height = preview_rect[3] - preview_rect[1]
-    montage = _make_montage([image for _, image in loaded], preview_width, preview_height)
+    montage = _make_montage(
+        [
+            (media_image, candidate.media_type == "video")
+            for candidate, media_image in loaded
+        ],
+        preview_width,
+        preview_height,
+    )
     preview_mask = Image.new("L", (preview_width, preview_height), 0)
     ImageDraw.Draw(preview_mask).rounded_rectangle(
         (0, 0, preview_width, preview_height), radius=round(28 * scale), fill=255
@@ -463,7 +689,7 @@ def render_folder_icon(
 
     output_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     canvas.save(output_path, format="PNG", optimize=True)
-    return [path for path, _ in loaded]
+    return [candidate.path for candidate, _ in loaded]
 
 
 def _read_state(path: Path) -> dict[str, Any] | None:
@@ -512,7 +738,7 @@ def ensure_folder_thumbnail(folder: Path, config: Config) -> ThumbnailOutcome:
     folder = folder.expanduser().absolute()
     icon_path, state_path = cache_paths(folder, config)
     try:
-        candidates, directory_states = discover_images(folder, config)
+        candidates, directory_states = discover_media(folder, config)
     except OSError as error:
         return ThumbnailOutcome(None, False, 0, f"unreadable: {error}")
 

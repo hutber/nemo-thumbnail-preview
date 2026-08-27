@@ -7,6 +7,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -167,6 +168,8 @@ def command_doctor(_args: argparse.Namespace) -> int:
     except ImportError:
         pillow = False
     checks.append(("Pillow", pillow, "sudo apt install python3-pil"))
+    ffmpeg = shutil.which("ffmpeg") is not None
+    checks.append(("ffmpeg", ffmpeg, "sudo apt install ffmpeg"))
     try:
         import gi
 

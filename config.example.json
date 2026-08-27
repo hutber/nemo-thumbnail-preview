@@ -4,5 +4,7 @@
   "max_scan_entries": 5000,
   "recursive_depth": 1,
   "workers": 2,
+  "video_seek_seconds": 5.0,
+  "video_timeout_seconds": 30,
   "icon_size": 512
 }

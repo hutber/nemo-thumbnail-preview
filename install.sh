@@ -20,6 +20,13 @@ if ! /usr/bin/python3 -c 'import PIL, gi; gi.require_version("Nemo", "3.0")' 2>/
     exit 1
 fi
 
+# Video previews use camera .THM sidecars when available and ffmpeg otherwise.
+if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo 'Missing ffmpeg, which is required for video previews. Run:' >&2
+    echo '  sudo apt install ffmpeg' >&2
+    exit 1
+fi
+
 # Keep the extension loader tiny; the importable package lives separately.
 install -d "$app_dir/nemo_folder_thumbnails" "$extension_dir" "$bin_dir"
 cp -a "$project_dir/src/nemo_folder_thumbnails/." "$app_dir/nemo_folder_thumbnails/"

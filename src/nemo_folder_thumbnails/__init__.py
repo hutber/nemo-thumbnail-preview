@@ -1,4 +1,4 @@
-"""Automatic image-cover thumbnails for folders displayed by Nemo."""
+"""Automatic media-cover thumbnails for folders displayed by Nemo."""
 
 from .core import Config, ThumbnailOutcome, ensure_folder_thumbnail, load_config
 
@@ -9,4 +9,4 @@ __all__ = [
     "load_config",
 ]
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"

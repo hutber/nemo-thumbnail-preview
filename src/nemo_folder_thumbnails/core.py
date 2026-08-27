@@ -23,7 +23,7 @@ from typing import Any, Iterable
 from urllib.parse import unquote, urlparse
 
 
-CACHE_FORMAT_VERSION = 3
+CACHE_FORMAT_VERSION = 4
 
 DEFAULT_IMAGE_EXTENSIONS = (
     ".avif",
@@ -61,6 +61,8 @@ DEFAULT_VIDEO_EXTENSIONS = (
     ".wmv",
 )
 
+DEFAULT_PDF_EXTENSIONS = (".pdf",)
+
 # GoPro and several other cameras place a small JPEG beside each video using
 # the same filename stem and a .THM extension.
 VIDEO_THUMBNAIL_EXTENSIONS = frozenset({".thm"})
@@ -87,8 +89,10 @@ class Config:
     workers: int = 2
     video_seek_seconds: float = 5.0
     video_timeout_seconds: int = 30
+    pdf_timeout_seconds: int = 30
     extensions: tuple[str, ...] = DEFAULT_IMAGE_EXTENSIONS
     video_extensions: tuple[str, ...] = DEFAULT_VIDEO_EXTENSIONS
+    pdf_extensions: tuple[str, ...] = DEFAULT_PDF_EXTENSIONS
     cover_names: tuple[str, ...] = DEFAULT_COVER_NAMES
     cache_dir: Path = Path(
         os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
@@ -107,6 +111,7 @@ class Config:
             "max_scan_entries",
             "workers",
             "video_timeout_seconds",
+            "pdf_timeout_seconds",
         ):
             if key in clean:
                 clean[key] = max(1, int(clean[key]))
@@ -117,7 +122,7 @@ class Config:
             clean["recursive_depth"] = min(5, max(0, int(clean["recursive_depth"])))
         if "video_seek_seconds" in clean:
             clean["video_seek_seconds"] = max(0.0, float(clean["video_seek_seconds"]))
-        for key in ("extensions", "video_extensions"):
+        for key in ("extensions", "video_extensions", "pdf_extensions"):
             if key in clean:
                 clean[key] = tuple(
                     value.lower()
@@ -135,7 +140,7 @@ class Config:
 
 @dataclass(frozen=True)
 class MediaCandidate:
-    """A possible image/video source and its cache-invalidation metadata."""
+    """A possible image, video, or PDF and its cache-invalidation metadata."""
 
     path: Path
     size: int
@@ -257,13 +262,13 @@ def _capture_date_key(path: Path) -> tuple[int, tuple[Any, ...]]:
 def _representative_candidates(
     entries: list[MediaCandidate], count: int
 ) -> list[MediaCandidate]:
-    """Choose recent images plus fallbacks spread through the collection."""
+    """Choose recent media plus fallbacks spread through the collection."""
 
     if len(entries) <= count:
         return entries
 
     # Prefer the most recent capture names. Add evenly spaced fallbacks so a
-    # corrupt image cannot prevent a useful cover from being generated.
+    # corrupt media file cannot prevent a useful cover from being generated.
     ordered = sorted(
         entries,
         key=lambda item: (_capture_date_key(item.path), item.mtime_ns),
@@ -290,7 +295,7 @@ def discover_media(
 ) -> tuple[list[MediaCandidate], list[dict[str, Any]]]:
     """Find bounded-depth media candidates and directory cache fingerprints.
 
-    The breadth-first queue makes direct child images win over deeper images.
+    The breadth-first queue makes direct child media win over deeper media.
     Both depth and entry count are capped so a large NAS tree cannot turn one
     visible folder into an unbounded scan.
     """
@@ -298,6 +303,9 @@ def discover_media(
     allowed_images = frozenset(extension.casefold() for extension in config.extensions)
     allowed_videos = frozenset(
         extension.casefold() for extension in config.video_extensions
+    )
+    allowed_pdfs = frozenset(
+        extension.casefold() for extension in config.pdf_extensions
     )
     cover_order = {name.casefold(): index for index, name in enumerate(config.cover_names)}
     entries: list[MediaCandidate] = []
@@ -341,7 +349,10 @@ def discover_media(
                 path = Path(entry.path)
                 suffix = path.suffix.casefold()
                 if suffix not in (
-                    allowed_images | allowed_videos | VIDEO_THUMBNAIL_EXTENSIONS
+                    allowed_images
+                    | allowed_videos
+                    | allowed_pdfs
+                    | VIDEO_THUMBNAIL_EXTENSIONS
                 ):
                     continue
                 stat_result = entry.stat(follow_symlinks=False)
@@ -355,12 +366,18 @@ def discover_media(
                     stat_result.st_mtime_ns,
                 )
                 continue
+            if suffix in allowed_videos:
+                media_type = "video"
+            elif suffix in allowed_pdfs:
+                media_type = "pdf"
+            else:
+                media_type = "image"
             entries.append(
                 MediaCandidate(
                     path=path,
                     size=stat_result.st_size,
                     mtime_ns=stat_result.st_mtime_ns,
-                    media_type="video" if suffix in allowed_videos else "image",
+                    media_type=media_type,
                     named_cover=path.stem.casefold() in cover_order,
                 )
             )
@@ -473,8 +490,60 @@ def _load_video_frame(path: Path, maximum_edge: int, config: Config):
     raise OSError(last_error or "ffmpeg could not extract a video frame")
 
 
+def _load_pdf_page(path: Path, maximum_edge: int, config: Config):
+    """Rasterize the first PDF page with Poppler in the isolated worker.
+
+    ``pdftocairo`` writes the PNG to stdout, avoiding temporary page files.
+    Limiting both the page range and output dimensions keeps large documents
+    bounded, while the timeout protects worker slots from malformed PDFs or
+    slow network reads.
+    """
+
+    from PIL import Image
+
+    pdftocairo = shutil.which("pdftocairo")
+    if not pdftocairo:
+        raise OSError("pdftocairo is required to render PDF previews")
+
+    command = [
+        pdftocairo,
+        "-q",
+        "-png",
+        "-singlefile",
+        "-f",
+        "1",
+        "-l",
+        "1",
+        "-scale-to",
+        str(maximum_edge),
+        str(path),
+        "-",
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            timeout=config.pdf_timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise OSError(
+            f"pdftocairo timed out after {config.pdf_timeout_seconds}s"
+        ) from error
+
+    if completed.returncode != 0 or not completed.stdout:
+        details = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise OSError(details or "pdftocairo produced no first-page preview")
+
+    try:
+        with Image.open(io.BytesIO(completed.stdout)) as page:
+            return page.convert("RGBA")
+    except OSError as error:
+        raise OSError("pdftocairo returned an invalid PNG") from error
+
+
 def _load_media(candidate: MediaCandidate, maximum_edge: int, config: Config):
-    """Load an image, a camera sidecar, or an extracted video frame."""
+    """Load an image, video frame, camera sidecar, or first PDF page."""
 
     if candidate.preview_path:
         try:
@@ -484,6 +553,8 @@ def _load_media(candidate: MediaCandidate, maximum_edge: int, config: Config):
             pass
     if candidate.media_type == "video":
         return _load_video_frame(candidate.path, maximum_edge, config)
+    if candidate.media_type == "pdf":
+        return _load_pdf_page(candidate.path, maximum_edge, config)
     return _load_image(candidate.path, maximum_edge)
 
 
@@ -543,18 +614,69 @@ def _draw_video_badge(image, bounds: tuple[int, int, int, int]) -> None:
     image.alpha_composite(layer)
 
 
-def _make_montage(media: list[tuple[Any, bool]], width: int, height: int):
-    """Arrange decoded media into a panel and mark each video with a play badge."""
+def _draw_pdf_badge(image, bounds: tuple[int, int, int, int]) -> None:
+    """Overlay a compact red PDF label inside one montage tile."""
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    left, top, right, bottom = bounds
+    tile_width = right - left
+    tile_height = bottom - top
+    margin = max(4, min(tile_width, tile_height) // 30)
+    badge_height = max(20, min(tile_width, tile_height) // 7)
+    badge_width = max(38, round(badge_height * 1.9))
+    badge_right = right - margin
+    badge_bottom = bottom - margin
+    badge_left = badge_right - badge_width
+    badge_top = badge_bottom - badge_height
+
+    layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    outline_width = max(1, badge_height // 14)
+    draw.rounded_rectangle(
+        (badge_left, badge_top, badge_right, badge_bottom),
+        radius=max(3, badge_height // 5),
+        fill=(194, 35, 45, 235),
+        outline=(255, 255, 255, 245),
+        width=outline_width,
+    )
+
+    # Pillow releases before 10.1 do not accept a size for the default font.
+    try:
+        font = ImageFont.load_default(size=max(10, round(badge_height * 0.55)))
+    except TypeError:
+        font = ImageFont.load_default()
+    label = "PDF"
+    label_box = draw.textbbox((0, 0), label, font=font, stroke_width=1)
+    label_width = label_box[2] - label_box[0]
+    label_height = label_box[3] - label_box[1]
+    label_x = badge_left + (badge_width - label_width) / 2
+    label_y = badge_top + (badge_height - label_height) / 2 - label_box[1]
+    draw.text(
+        (round(label_x), round(label_y)),
+        label,
+        font=font,
+        fill=(255, 255, 255, 255),
+        stroke_width=1,
+        stroke_fill=(120, 10, 18, 255),
+    )
+    image.alpha_composite(layer)
+
+
+def _make_montage(media: list[tuple[Any, str]], width: int, height: int):
+    """Arrange decoded media and mark video and PDF tiles by media type."""
 
     from PIL import Image, ImageDraw
 
     montage = Image.new("RGBA", (width, height), (26, 31, 40, 255))
     count = len(media)
     if count == 1:
-        source, is_video = media[0]
+        source, media_type = media[0]
         montage.alpha_composite(_fit_image(source, (width, height)))
-        if is_video:
+        if media_type == "video":
             _draw_video_badge(montage, (0, 0, width, height))
+        elif media_type == "pdf":
+            _draw_pdf_badge(montage, (0, 0, width, height))
         return montage
 
     columns = 2
@@ -565,7 +687,7 @@ def _make_montage(media: list[tuple[Any, bool]], width: int, height: int):
     draw = ImageDraw.Draw(montage)
     draw.rectangle((0, 0, width, height), fill=(28, 34, 45, 255))
 
-    for index, (source, is_video) in enumerate(media):
+    for index, (source, media_type) in enumerate(media):
         row, column = divmod(index, columns)
         left = column * (cell_width + gap)
         top = row * (cell_height + gap)
@@ -574,8 +696,10 @@ def _make_montage(media: list[tuple[Any, bool]], width: int, height: int):
         montage.alpha_composite(
             _fit_image(source, (right - left, bottom - top)), (left, top)
         )
-        if is_video:
+        if media_type == "video":
             _draw_video_badge(montage, (left, top, right, bottom))
+        elif media_type == "pdf":
+            _draw_pdf_badge(montage, (left, top, right, bottom))
     return montage
 
 
@@ -585,7 +709,7 @@ def render_folder_icon(
     """Render a transparent folder-shaped PNG and return sources actually used.
 
     A specially named cover is used on its own.  Otherwise corrupt/unsupported
-    files are skipped until enough valid images exist for the montage.
+    files are skipped until enough valid previews exist for the montage.
     """
 
     from PIL import Image, ImageDraw, ImageFilter
@@ -627,7 +751,7 @@ def render_folder_icon(
         return tuple(round(value * scale) for value in values)  # type: ignore[return-value]
 
     # A soft shadow and blue folder back keep the result recognizable as a
-    # directory, while the front panel is entirely devoted to the images.
+    # directory, while the front panel is devoted to the media previews.
     silhouette = Image.new("L", (size, size), 0)
     shape = ImageDraw.Draw(silhouette)
     shape.rounded_rectangle(box((24, 76, 488, 474)), radius=round(48 * scale), fill=255)
@@ -665,7 +789,7 @@ def render_folder_icon(
     preview_height = preview_rect[3] - preview_rect[1]
     montage = _make_montage(
         [
-            (media_image, candidate.media_type == "video")
+            (media_image, candidate.media_type)
             for candidate, media_image in loaded
         ],
         preview_width,
@@ -743,7 +867,7 @@ def ensure_folder_thumbnail(folder: Path, config: Config) -> ThumbnailOutcome:
         return ThumbnailOutcome(None, False, 0, f"unreadable: {error}")
 
     # Directory mtimes detect additions/removals; candidate size and mtimes
-    # detect edits to the actual images used to build a cover.
+    # detect edits to the actual media used to build a cover.
     fingerprint = {
         "format": CACHE_FORMAT_VERSION,
         "folder": str(folder),

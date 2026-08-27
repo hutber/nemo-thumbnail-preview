@@ -1,15 +1,16 @@
 # Nemo Folder Thumbnails
 
-Automatically show image and video previews on folder icons in [Nemo](https://github.com/linuxmint/nemo), the Cinnamon file manager.
+Automatically show image, video, and PDF previews on folder icons in [Nemo](https://github.com/linuxmint/nemo), the Cinnamon file manager.
 
-The extension works only in Nemo's large icon views. It leaves list, compact, and small-icon views untouched, preserves manually selected custom icons, supports mounted NAS folders, and performs image decoding outside Nemo so the file manager remains responsive.
+The extension works only in Nemo's large icon views. It leaves list, compact, and small-icon views untouched, preserves manually selected custom icons, supports mounted NAS folders, and performs media decoding outside Nemo so the file manager remains responsive.
 
 ## Features
 
-- Generates a folder-shaped cover containing up to four images.
+- Generates a folder-shaped cover containing up to four media previews.
 - Uses camera `.THM` sidecars or extracts representative video frames with `ffmpeg`.
 - Marks every video tile with a high-contrast play badge.
-- Prefers `cover`, `folder`, `front`, `poster`, `preview`, or `thumbnail` images.
+- Renders the first page of PDFs with Poppler and marks each with a red `PDF` badge.
+- Prefers media named `cover`, `folder`, `front`, `poster`, `preview`, or `thumbnail`.
 - Searches the folder and one subfolder level by default.
 - Runs only for folders currently presented by Nemo.
 - Activates only at the configured icon-view zoom level.
@@ -40,8 +41,9 @@ When a cover is hidden, its cached PNG is retained. Returning to a qualifying ic
 - PyGObject with the Nemo 3.0 introspection bindings
 - Pillow
 - FFmpeg for videos without camera-generated thumbnails
+- Poppler (`pdftocairo`) for first-page PDF previews
 
-The extension has been tested with Nemo 6.4.5, nemo-python 6.4.0, Python 3.13, and Pillow 11.3.
+The extension has been tested with Nemo 6.4.5, nemo-python 6.4.0, Python 3.13, Pillow 11.3, FFmpeg 7.1.1, and Poppler 25.03.
 
 ## Installation
 
@@ -50,10 +52,10 @@ The extension has been tested with Nemo 6.4.5, nemo-python 6.4.0, Python 3.13, a
 Ubuntu, Linux Mint, and Debian-based distributions:
 
 ```bash
-sudo apt install nemo-python python3-pil python3-gi gir1.2-nemo-3.0 ffmpeg
+sudo apt install nemo-python python3-pil python3-gi gir1.2-nemo-3.0 ffmpeg poppler-utils
 ```
 
-Package names vary on other distributions. Install their equivalents for Nemo's Python extension loader, PyGObject, Pillow, and FFmpeg.
+Package names vary on other distributions. Install their equivalents for Nemo's Python extension loader, PyGObject, Pillow, FFmpeg, and Poppler.
 
 ### 2. Download the repository
 
@@ -101,7 +103,7 @@ There is no context-menu command to run. Open a containing folder in Nemo and se
 
 The first visit may take several seconds on a NAS or in a folder with many entries. Each later visit rechecks the visible folders, but normally produces fast cache hits. When a queue detects one or more changed covers, the extension reloads each affected Nemo window once after the queue drains. An unchanged queue does not reload the view.
 
-A folder remains generic when it has no decodable image or supported video within the configured search depth. PDFs and application files are not used as cover sources.
+A folder remains generic when it has no decodable image, supported video, or PDF within the configured search depth. Other document and application files are not used as cover sources.
 
 ## Media selection
 
@@ -129,6 +131,10 @@ Supported video filename extensions include:
 
 When a video has a same-stem `.THM` file, such as `GX010001.MP4` and `GX010001.THM`, the camera thumbnail is used immediately. Otherwise FFmpeg seeks to five seconds and extracts a scaled frame. Very short clips fall back to a frame near the beginning. Every video tile receives a play badge so it remains distinguishable from a photo in mixed montages. Unreadable videos are skipped.
 
+The supported PDF filename extension is `.pdf`.
+
+PDF files use the first page as their preview. Poppler renders only that page at a bounded resolution in the isolated worker process. A red `PDF` badge distinguishes documents in mixed montages. Password-protected, malformed, or unreadable PDFs are skipped.
+
 ## Configuration
 
 The defaults work without a configuration file. To customize them:
@@ -148,8 +154,10 @@ cp config.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/nemo-folder-thumbnails
 | `workers` | `2` | Maximum simultaneous renderer processes. |
 | `video_seek_seconds` | `5.0` | Preferred timestamp for FFmpeg frame extraction. |
 | `video_timeout_seconds` | `30` | Per-attempt FFmpeg timeout. |
+| `pdf_timeout_seconds` | `30` | First-page Poppler rendering timeout. |
 | `extensions` | built-in list | Candidate image extensions, including the leading dots. |
 | `video_extensions` | built-in list | Candidate video extensions, including the leading dots. |
+| `pdf_extensions` | `.pdf` | Candidate PDF extensions, including the leading dot. |
 | `cover_names` | built-in list | Filename stems treated as explicit covers. |
 | `cache_dir` | XDG cache path | Optional custom cache location. |
 
@@ -205,7 +213,7 @@ InfoProvider checks containing-folder view and zoom
         ▼
 Gio.Subprocess runs a bounded worker outside Nemo
         │
-        ├── scans for candidate images and videos
+        ├── scans for candidate images, videos, and PDFs
         ├── checks the JSON cache fingerprint
         └── renders a transparent PNG when stale
         │
@@ -215,7 +223,7 @@ Extension sets metadata::custom-icon and refreshes Nemo
 
 Refreshes are batched rather than emitted for every icon. A short drain debounce lets Nemo finish enumerating the current listing. If any worker rendered, added, or removed a cover, one `NemoWindow::reload` action repaints the containing folder after the queue drains. A queue made entirely of unchanged cache hits does not reload Nemo. A ten-second suppression window prevents an extension-triggered reload from starting an identical queue again; genuine navigation into the folder clears that guard and always starts a fresh check.
 
-Nemo embeds Python in its GTK/GLib process. Pillow image decoding and FFmpeg frame extraction are deliberately isolated in `/usr/bin/python3` child processes. Those processes are launched and reaped through `Gio.Subprocess`, so neither decoding nor process waiting blocks Nemo's main loop.
+Nemo embeds Python in its GTK/GLib process. Pillow image decoding, FFmpeg frame extraction, and Poppler PDF rendering are deliberately isolated in `/usr/bin/python3` child processes. Those processes are launched and reaped through `Gio.Subprocess`, so neither decoding nor process waiting blocks Nemo's main loop.
 
 The cache lives at `${XDG_CACHE_HOME:-~/.cache}/nemo-folder-thumbnails`. Every PNG has a JSON sidecar containing directory mtimes, candidate image size/mtime information, render settings, and the source folder. Cache files are replaced atomically so Nemo cannot observe a half-written image.
 
@@ -238,8 +246,9 @@ Confirm that `nemo-python` is installed, run `./install.sh` again, and fully res
 Check that:
 
 - The containing folder is in icon view at or above `minimum_zoom_level`.
-- A supported, decodable image or video exists within `recursive_depth`.
+- A supported, decodable image, video, or PDF exists within `recursive_depth`.
 - FFmpeg is installed when a video has no matching `.THM` sidecar.
+- Poppler's `pdftocairo` is installed for PDF previews.
 - The folder does not already have a manual custom icon.
 - The mounted drive is readable.
 
@@ -293,7 +302,7 @@ install.sh                   per-user installer
 uninstall.sh                 metadata-aware uninstaller
 ```
 
-Contributions are welcome. Please keep filesystem scanning bounded, preserve manually selected icons, avoid doing image work on Nemo's main thread, and include tests for behavior changes.
+Contributions are welcome. Please keep filesystem scanning bounded, preserve manually selected icons, avoid doing media work on Nemo's main thread, and include tests for behavior changes.
 
 ## Uninstall
 
@@ -304,11 +313,11 @@ From the repository checkout:
 nemo --quit
 ```
 
-The uninstaller first clears plugin-owned icons for reachable folders, then removes the loader, runtime package, and CLI. It retains the image cache because folders on a disconnected drive cannot have their metadata cleared safely. Delete the cache manually only after confirming that no folder still refers to it.
+The uninstaller first clears plugin-owned icons for reachable folders, then removes the loader, runtime package, and CLI. It retains the thumbnail cache because folders on a disconnected drive cannot have their metadata cleared safely. Delete the cache manually only after confirming that no folder still refers to it.
 
 ## Privacy
 
-All scanning and rendering happens locally. The extension makes no network requests. Images and videos on a network share are read only through the share already mounted by the user.
+All scanning and rendering happens locally. The extension makes no network requests. Images, videos, and PDFs on a network share are read only through the share already mounted by the user.
 
 ## License
 

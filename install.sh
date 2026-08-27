@@ -27,6 +27,13 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
     exit 1
 fi
 
+# PDF previews rasterize the first page with Poppler in the worker process.
+if ! command -v pdftocairo >/dev/null 2>&1; then
+    echo 'Missing pdftocairo, which is required for PDF previews. Run:' >&2
+    echo '  sudo apt install poppler-utils' >&2
+    exit 1
+fi
+
 # Keep the extension loader tiny; the importable package lives separately.
 install -d "$app_dir/nemo_folder_thumbnails" "$extension_dir" "$bin_dir"
 cp -a "$project_dir/src/nemo_folder_thumbnails/." "$app_dir/nemo_folder_thumbnails/"

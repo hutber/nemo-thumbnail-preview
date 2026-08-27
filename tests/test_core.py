@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,13 +108,37 @@ class ThumbnailTests(unittest.TestCase):
 
     def test_video_tile_has_play_badge(self) -> None:
         source = Image.new("RGBA", (200, 100), (40, 80, 120, 255))
-        photo_montage = _make_montage([(source, False)], 200, 100)
-        video_montage = _make_montage([(source, True)], 200, 100)
+        photo_montage = _make_montage([(source, "image")], 200, 100)
+        video_montage = _make_montage([(source, "video")], 200, 100)
 
         # The badge occupies the lower-right corner; a photo keeps the source
         # pixel while a video receives the dark translucent play-button layer.
         self.assertEqual((40, 80, 120, 255), photo_montage.getpixel((180, 80)))
         self.assertNotEqual(photo_montage.getpixel((180, 80)), video_montage.getpixel((180, 80)))
+
+    @unittest.skipUnless(shutil.which("pdftocairo"), "pdftocairo is required")
+    def test_pdf_first_page_is_used(self) -> None:
+        document = self.folder / "guide.pdf"
+        Image.new("RGB", (300, 500), (245, 240, 220)).save(document, "PDF")
+
+        candidates, _ = discover_media(self.folder, self.config)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("pdf", candidates[0].media_type)
+
+        outcome = ensure_folder_thumbnail(self.folder, self.config)
+        self.assertTrue(outcome.rendered)
+        self.assertEqual(1, outcome.source_count)
+        _, state_path = cache_paths(self.folder, self.config)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual([str(document)], state["rendered_sources"])
+
+    def test_pdf_tile_has_pdf_badge(self) -> None:
+        source = Image.new("RGBA", (200, 100), (245, 240, 220, 255))
+        photo_montage = _make_montage([(source, "image")], 200, 100)
+        pdf_montage = _make_montage([(source, "pdf")], 200, 100)
+
+        self.assertEqual((245, 240, 220, 255), photo_montage.getpixel((180, 80)))
+        self.assertNotEqual(photo_montage.getpixel((180, 80)), pdf_montage.getpixel((180, 80)))
 
     def test_icon_ownership_is_limited_to_cache(self) -> None:
         icon_path, _ = cache_paths(self.folder, self.config)

@@ -170,6 +170,10 @@ def command_doctor(_args: argparse.Namespace) -> int:
     checks.append(("Pillow", pillow, "sudo apt install python3-pil"))
     ffmpeg = shutil.which("ffmpeg") is not None
     checks.append(("ffmpeg", ffmpeg, "sudo apt install ffmpeg"))
+    pdftocairo = shutil.which("pdftocairo") is not None
+    checks.append(
+        ("PDF renderer", pdftocairo, "sudo apt install poppler-utils")
+    )
     try:
         import gi
 

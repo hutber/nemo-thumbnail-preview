@@ -27,7 +27,7 @@ from .view_policy import NemoViewPolicy
 
 
 LOGGER = logging.getLogger("nemo-folder-thumbnails")
-PLUGIN_DESCRIPTION = "Show image previews on folders in Nemo's large icon view"
+PLUGIN_DESCRIPTION = "Show media previews on folders in Nemo's large icon view"
 
 # Nemo can instantiate the interfaces implemented by this class separately.
 # Keep location ownership and reload suppression shared so the InfoProvider can

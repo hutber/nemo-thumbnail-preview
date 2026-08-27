@@ -1,0 +1,235 @@
+#!/usr/bin/python3
+"""Maintenance and diagnostics CLI for Nemo Folder Thumbnails."""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+from pathlib import Path
+
+
+# Prefer the installed runtime, but also work directly from a source checkout.
+data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+installed_package = data_home / "nemo-folder-thumbnails"
+checkout_package = Path(__file__).resolve().parents[1] / "src"
+for package_root in (installed_package, checkout_package):
+    if package_root.is_dir():
+        sys.path.insert(0, str(package_root))
+        break
+
+from nemo_folder_thumbnails.core import (  # noqa: E402
+    cache_paths,
+    ensure_folder_thumbnail,
+    load_config,
+    owns_icon,
+)
+from nemo_folder_thumbnails.view_policy import NemoViewPolicy  # noqa: E402
+
+
+def get_icon(path: Path) -> str | None:
+    """Return a folder's current custom-icon URI from GIO metadata."""
+
+    from gi.repository import Gio
+
+    info = Gio.File.new_for_path(str(path)).query_info(
+        "metadata::custom-icon", Gio.FileQueryInfoFlags.NONE, None
+    )
+    return info.get_attribute_string("metadata::custom-icon")
+
+
+def set_icon(path: Path, uri: str | None) -> None:
+    """Set a custom icon, or unset it when *uri* is ``None``."""
+
+    from gi.repository import Gio
+
+    gio_file = Gio.File.new_for_path(str(path))
+    if uri:
+        gio_file.set_attribute_string(
+            "metadata::custom-icon", uri, Gio.FileQueryInfoFlags.NONE, None
+        )
+    else:
+        gio_file.set_attribute(
+            "metadata::custom-icon",
+            Gio.FileAttributeType.INVALID,
+            None,
+            Gio.FileQueryInfoFlags.NONE,
+            None,
+        )
+
+
+def command_generate(args: argparse.Namespace) -> int:
+    """Generate covers and optionally apply them outside Nemo's automatic flow."""
+
+    config = load_config()
+    result = 0
+    for value in args.folders:
+        folder = Path(value).expanduser().absolute()
+        outcome = ensure_folder_thumbnail(folder, config)
+        if outcome.icon_path:
+            print(f"{folder}: {outcome.reason} -> {outcome.icon_path}")
+            if args.apply:
+                current = get_icon(folder)
+                if current and not owns_icon(current, config.cache_dir) and not args.force:
+                    print(f"  skipped custom icon (use --force to replace it)", file=sys.stderr)
+                    result = 1
+                else:
+                    set_icon(folder, outcome.icon_path.resolve().as_uri())
+        else:
+            print(f"{folder}: {outcome.reason}")
+    return result
+
+
+def command_clear(args: argparse.Namespace) -> int:
+    """Clear only icons proven to belong to this plugin."""
+
+    config = load_config()
+    for value in args.folders:
+        folder = Path(value).expanduser().absolute()
+        current = get_icon(folder)
+        if owns_icon(current, config.cache_dir):
+            set_icon(folder, None)
+            print(f"{folder}: cleared")
+        else:
+            print(f"{folder}: no plugin-owned icon")
+    return 0
+
+
+def command_clear_known(_args: argparse.Namespace) -> int:
+    """Clear reachable plugin-owned icons recorded by cache sidecars."""
+
+    config = load_config()
+    cleared = 0
+    for state_path in config.cache_dir.glob("folder-*.json"):
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            folder = Path(state["fingerprint"]["folder"])
+            if folder.is_dir() and owns_icon(get_icon(folder), config.cache_dir):
+                set_icon(folder, None)
+                cleared += 1
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+    print(f"Cleared {cleared} plugin-owned folder icon(s).")
+    return 0
+
+
+def command_prune(_args: argparse.Namespace) -> int:
+    """Delete cache pairs whose source folders no longer exist."""
+
+    config = load_config()
+    removed = 0
+    for state_path in config.cache_dir.glob("folder-*.json"):
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            folder = Path(state["fingerprint"]["folder"])
+            stale = not folder.exists()
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            stale = True
+        if stale:
+            icon_path = state_path.with_suffix(".png")
+            state_path.unlink(missing_ok=True)
+            icon_path.unlink(missing_ok=True)
+            removed += 1
+    print(f"Pruned {removed} stale cache entr{'y' if removed == 1 else 'ies'}.")
+    return 0
+
+
+def command_view_state(args: argparse.Namespace) -> int:
+    """Explain the view-mode decision for one or more containing folders."""
+
+    config = load_config()
+    policy = NemoViewPolicy(config.minimum_zoom_level, ttl_seconds=0)
+    for value in args.folders:
+        folder = Path(value).expanduser().absolute()
+        state = policy.state_for(folder)
+        print(
+            f"{folder}: view={state.view}, zoom={state.zoom_level}, "
+            f"folder-thumbnails={'on' if state.active else 'off'}"
+        )
+    return 0
+
+
+def command_doctor(_args: argparse.Namespace) -> int:
+    """Check the system integration dependencies needed by Nemo."""
+
+    checks: list[tuple[str, bool, str]] = []
+    nemo_python = any(
+        Path(path).is_file()
+        for path in glob.glob("/usr/lib/*/nemo/extensions-3.0/libnemo-python.so")
+    )
+    checks.append(("nemo-python loader", nemo_python, "sudo apt install nemo-python"))
+    try:
+        import PIL  # noqa: F401
+
+        pillow = True
+    except ImportError:
+        pillow = False
+    checks.append(("Pillow", pillow, "sudo apt install python3-pil"))
+    try:
+        import gi
+
+        gi.require_version("Nemo", "3.0")
+        from gi.repository import Nemo  # noqa: F401
+
+        nemo_gi = True
+    except (ImportError, ValueError):
+        nemo_gi = False
+    checks.append(("Nemo GI API", nemo_gi, "sudo apt install gir1.2-nemo-3.0 python3-gi"))
+
+    failed = False
+    for name, passed, fix in checks:
+        print(f"{'OK' if passed else 'MISSING':7} {name}")
+        if not passed:
+            print(f"        Fix: {fix}")
+            failed = True
+    return 1 if failed else 0
+
+
+def parser() -> argparse.ArgumentParser:
+    """Build the CLI without parsing at import time, which keeps tests simple."""
+
+    main = argparse.ArgumentParser(
+        description="Generate and inspect Nemo folder-cover thumbnails."
+    )
+    subcommands = main.add_subparsers(dest="command", required=True)
+
+    generate = subcommands.add_parser("generate", help="generate a cover for a folder")
+    generate.add_argument("folders", nargs="+")
+    generate.add_argument("--apply", action="store_true", help="set it as the custom icon")
+    generate.add_argument("--force", action="store_true", help="replace a manual custom icon")
+    generate.set_defaults(handler=command_generate)
+
+    clear = subcommands.add_parser("clear", help="clear plugin-owned custom icons")
+    clear.add_argument("folders", nargs="+")
+    clear.set_defaults(handler=command_clear)
+
+    clear_known = subcommands.add_parser(
+        "clear-known", help="clear icons for every folder recorded in the cache"
+    )
+    clear_known.set_defaults(handler=command_clear_known)
+
+    prune = subcommands.add_parser("prune", help="remove cache for deleted folders")
+    prune.set_defaults(handler=command_prune)
+
+    view_state = subcommands.add_parser(
+        "view-state", help="show whether a folder's current Nemo view enables covers"
+    )
+    view_state.add_argument("folders", nargs="+")
+    view_state.set_defaults(handler=command_view_state)
+
+    doctor = subcommands.add_parser("doctor", help="check runtime dependencies")
+    doctor.set_defaults(handler=command_doctor)
+    return main
+
+
+def main() -> int:
+    """Dispatch the selected subcommand and return its process exit status."""
+
+    args = parser().parse_args()
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

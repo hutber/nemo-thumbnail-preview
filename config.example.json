@@ -1,0 +1,8 @@
+{
+  "minimum_zoom_level": 4,
+  "max_images": 4,
+  "max_scan_entries": 5000,
+  "recursive_depth": 1,
+  "workers": 2,
+  "icon_size": 512
+}

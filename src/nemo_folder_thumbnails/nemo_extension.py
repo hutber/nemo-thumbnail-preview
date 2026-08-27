@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,8 @@ from typing import Any
 import gi
 
 gi.require_version("Nemo", "3.0")
-from gi.repository import Gio, GLib, GObject, Nemo  # noqa: E402
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, GObject, Gtk, Nemo  # noqa: E402
 
 from .core import ThumbnailOutcome, load_config, owns_icon
 from .view_policy import NemoViewPolicy
@@ -26,6 +28,12 @@ from .view_policy import NemoViewPolicy
 
 LOGGER = logging.getLogger("nemo-folder-thumbnails")
 PLUGIN_DESCRIPTION = "Show image previews on folders in Nemo's large icon view"
+
+# Nemo can instantiate the interfaces implemented by this class separately.
+# Keep location ownership and reload suppression shared so the InfoProvider can
+# find windows registered by LocationWidgetProvider, including across a reload.
+_LOCATION_WINDOWS: dict[str, dict[int, weakref.ReferenceType[Any]]] = {}
+_RELOAD_SUPPRESS_UNTIL: dict[Path, float] = {}
 
 if os.environ.get("NEMO_FOLDER_THUMBNAILS_DEBUG"):
     debug_handler = logging.StreamHandler()
@@ -75,6 +83,7 @@ def _set_custom_icon(path: Path, icon_uri: str | None) -> bool:
 class FolderThumbnailExtension(
     GObject.GObject,
     Nemo.InfoProvider,
+    Nemo.LocationWidgetProvider,
     Nemo.NameAndDescProvider,
 ):
     """Provide generated folder covers for directories Nemo currently displays."""
@@ -95,11 +104,48 @@ class FolderThumbnailExtension(
         self._queue: deque[tuple[Path, str]] = deque()
         self._running: dict[Path, tuple[Gio.Subprocess, int]] = {}
         self._last_checked: dict[Path, float] = {}
+        self._batch_folders: set[Path] = set()
+        self._dirty_parents: set[Path] = set()
+        self._suppress_until = _RELOAD_SUPPRESS_UNTIL
+        self._drain_source: int | None = None
+        self._location_windows = _LOCATION_WINDOWS
 
     def get_name_and_desc(self):
         """Expose a human-readable entry in Nemo Preferences > Plugins."""
 
         return [f"nemo-folder-thumbnails:::{PLUGIN_DESCRIPTION}"]
+
+    def get_widget(self, uri: str, window: Any):
+        """Remember which Nemo window owns a location without showing UI.
+
+        LocationWidgetProvider is the public extension API that supplies the
+        window instance.  The hidden box is only a lifecycle token: destroying
+        it unregisters the window/location association automatically.
+        """
+
+        location_uri = Gio.File.new_for_uri(uri).get_uri()
+        widget = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 0)
+        widget.set_no_show_all(True)
+        token = id(widget)
+        self._location_windows.setdefault(location_uri, {})[token] = weakref.ref(
+            window
+        )
+        widget.connect(
+            "destroy", self._location_widget_destroyed, location_uri, token
+        )
+        return widget
+
+    def _location_widget_destroyed(
+        self, _widget: Gtk.Widget, location_uri: str, token: int
+    ) -> None:
+        """Drop a window association when Nemo closes or navigates its slot."""
+
+        windows = self._location_windows.get(location_uri)
+        if not windows:
+            return
+        windows.pop(token, None)
+        if not windows:
+            self._location_windows.pop(location_uri, None)
 
     def update_file_info(self, file_info: Any) -> None:
         """React to a directory becoming visible in the current Nemo listing."""
@@ -129,14 +175,21 @@ class FolderThumbnailExtension(
             return
 
         now = time.monotonic()
+        if now < self._suppress_until.get(parent, 0.0):
+            return
+        self._suppress_until.pop(parent, None)
         if now - self._last_checked.get(folder, 0.0) < 2.0:
             return
         if folder in self._pending:
             return
         self._pending.add(folder)
+        self._batch_folders.add(folder)
         self._last_checked[folder] = now
         LOGGER.debug("queued %s", folder)
 
+        if self._drain_source:
+            GLib.source_remove(self._drain_source)
+            self._drain_source = None
         self._queue.append((folder, file_info.get_uri()))
         self._start_workers()
 
@@ -165,6 +218,7 @@ class FolderThumbnailExtension(
                 self._worker_finished,
                 (folder, uri),
             )
+        self._schedule_drained_refresh()
 
     @staticmethod
     def _spawn_worker(folder: Path) -> Gio.Subprocess:
@@ -263,7 +317,7 @@ class FolderThumbnailExtension(
         if not self._policy.state_for(folder.parent).active:
             LOGGER.debug("view became inactive before applying %s", folder)
             if current_is_ours and _set_custom_icon(folder, None):
-                self._refresh_file_info(uri)
+                self._dirty_parents.add(folder.parent)
             return GLib.SOURCE_REMOVE
 
         desired_uri = outcome.icon_path.resolve().as_uri() if outcome.icon_path else None
@@ -273,8 +327,70 @@ class FolderThumbnailExtension(
         if desired_uri or current_is_ours:
             if _set_custom_icon(folder, desired_uri):
                 LOGGER.debug("applied %s to %s", desired_uri, folder)
-                self._refresh_file_info(uri)
+                self._dirty_parents.add(folder.parent)
         return GLib.SOURCE_REMOVE
+
+    def _schedule_drained_refresh(self) -> None:
+        """Debounce queue completion so Nemo can finish enumerating the view."""
+
+        if self._queue or self._running or self._drain_source:
+            return
+        self._drain_source = GLib.timeout_add(350, self._finish_drained_batch)
+
+    def _finish_drained_batch(self) -> bool:
+        """Reload each changed containing folder once after all workers finish."""
+
+        self._drain_source = None
+        if self._queue or self._running:
+            self._schedule_drained_refresh()
+            return GLib.SOURCE_REMOVE
+
+        now = time.monotonic()
+        for folder in self._batch_folders:
+            self._last_checked[folder] = now
+        self._batch_folders.clear()
+
+        dirty_parents = set(self._dirty_parents)
+        self._dirty_parents.clear()
+        for parent in dirty_parents:
+            # A forced reload calls update_file_info again.  Suppression keeps
+            # that repaint from starting an identical cache-hit batch.
+            self._suppress_until[parent] = now + 10.0
+        self._force_folder_refresh(dirty_parents)
+        return GLib.SOURCE_REMOVE
+
+    def _force_folder_refresh(self, parents: set[Path]) -> None:
+        """Emit NemoWindow's public reload action once per affected window."""
+
+        if not parents:
+            return
+
+        windows: dict[int, Any] = {}
+        for parent in parents:
+            uri = Gio.File.new_for_path(str(parent)).get_uri()
+            for token, window_reference in list(
+                self._location_windows.get(uri, {}).items()
+            ):
+                window = window_reference()
+                if window is None:
+                    self._location_windows[uri].pop(token, None)
+                else:
+                    windows[id(window)] = window
+
+        # The location provider normally supplies the exact window.  Falling
+        # back to active Nemo toplevels also handles extensions loaded while a
+        # location was already open.
+        if not windows:
+            for window in Gtk.Window.list_toplevels():
+                if window.__gtype__.name == "NemoWindow" and window.is_active():
+                    windows[id(window)] = window
+
+        for window in windows.values():
+            try:
+                LOGGER.debug("forcing Nemo refresh after queue drain")
+                window.emit("reload")
+            except (TypeError, RuntimeError) as error:
+                LOGGER.warning("Could not refresh Nemo window: %s", error)
 
     @staticmethod
     def _refresh_file_info(uri: str) -> None:

@@ -1,5 +1,7 @@
 # Nemo Folder Thumbnails
 
+<img width="563" height="695" alt="Screenshot from 2026-08-27 12-45-55" src="https://github.com/user-attachments/assets/bc5f51d2-2b0b-4cd2-a6ed-10fe60e3be78" />
+
 Automatically show image, video, and PDF previews on folder icons in [Nemo](https://github.com/linuxmint/nemo), the Cinnamon file manager.
 
 The extension works only in Nemo's large icon views. It leaves list, compact, and small-icon views untouched, preserves manually selected custom icons, supports mounted NAS folders, and performs media decoding outside Nemo so the file manager remains responsive.

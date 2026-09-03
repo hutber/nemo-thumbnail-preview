@@ -22,7 +22,7 @@ gi.require_version("Nemo", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, GObject, Gtk, Nemo  # noqa: E402
 
-from .core import ThumbnailOutcome, load_config, owns_icon
+from .core import Config, ThumbnailOutcome, load_config, owns_icon, save_config_options
 from .view_policy import NemoViewPolicy
 
 
@@ -35,6 +35,8 @@ PLUGIN_DESCRIPTION = "Show media previews on folders in Nemo's large icon view"
 _LOCATION_WINDOWS: dict[str, dict[int, weakref.ReferenceType[Any]]] = {}
 _RELOAD_SUPPRESS_UNTIL: dict[Path, float] = {}
 _LAST_CHECKED: dict[Path, float] = {}
+_SHARED_CONFIG: Config | None = None
+_SHARED_CONFIG_REVISION = 0
 
 if os.environ.get("NEMO_FOLDER_THUMBNAILS_DEBUG"):
     debug_handler = logging.StreamHandler()
@@ -43,11 +45,11 @@ if os.environ.get("NEMO_FOLDER_THUMBNAILS_DEBUG"):
     LOGGER.setLevel(logging.DEBUG)
 
 
-def _get_custom_icon(path: Path) -> str | None:
+def _get_custom_icon(gio_file: Gio.File) -> str | None:
     """Read Nemo's custom-icon metadata without treating missing metadata as error."""
 
     try:
-        info = Gio.File.new_for_path(str(path)).query_info(
+        info = gio_file.query_info(
             "metadata::custom-icon", Gio.FileQueryInfoFlags.NONE, None
         )
         return info.get_attribute_string("metadata::custom-icon")
@@ -55,10 +57,9 @@ def _get_custom_icon(path: Path) -> str | None:
         return None
 
 
-def _set_custom_icon(path: Path, icon_uri: str | None) -> bool:
+def _set_custom_icon(gio_file: Gio.File, icon_uri: str | None) -> bool:
     """Set or unset GIO custom-icon metadata for one folder."""
 
-    gio_file = Gio.File.new_for_path(str(path))
     try:
         if icon_uri:
             gio_file.set_attribute_string(
@@ -77,7 +78,9 @@ def _set_custom_icon(path: Path, icon_uri: str | None) -> bool:
             )
         return True
     except GLib.Error as error:
-        LOGGER.warning("Could not update icon metadata for %s: %s", path, error)
+        LOGGER.warning(
+            "Could not update icon metadata for %s: %s", gio_file.get_uri(), error
+        )
         return False
 
 
@@ -85,6 +88,7 @@ class FolderThumbnailExtension(
     GObject.GObject,
     Nemo.InfoProvider,
     Nemo.LocationWidgetProvider,
+    Nemo.MenuProvider,
     Nemo.NameAndDescProvider,
 ):
     """Provide generated folder covers for directories Nemo currently displays."""
@@ -93,16 +97,22 @@ class FolderThumbnailExtension(
         """Load settings and initialize a bounded asynchronous process queue."""
 
         super().__init__()
+        global _SHARED_CONFIG, _SHARED_CONFIG_REVISION
         try:
-            self._config = load_config()
+            loaded_config = load_config()
         except (OSError, ValueError) as error:
             LOGGER.warning("Using default configuration: %s", error)
-            from .core import Config
-
-            self._config = Config()
+            loaded_config = Config()
+        if _SHARED_CONFIG is None:
+            _SHARED_CONFIG = loaded_config
+        elif _SHARED_CONFIG != loaded_config:
+            _SHARED_CONFIG = loaded_config
+            _SHARED_CONFIG_REVISION += 1
+        self._config = _SHARED_CONFIG
+        self._config_revision = _SHARED_CONFIG_REVISION
         self._policy = NemoViewPolicy(self._config.minimum_zoom_level)
         self._pending: set[Path] = set()
-        self._queue: deque[tuple[Path, str]] = deque()
+        self._queue: deque[tuple[Path, str, int]] = deque()
         self._running: dict[Path, tuple[Gio.Subprocess, int]] = {}
         self._last_checked = _LAST_CHECKED
         self._batch_folders: set[Path] = set()
@@ -115,6 +125,118 @@ class FolderThumbnailExtension(
         """Expose a human-readable entry in Nemo Preferences > Plugins."""
 
         return [f"nemo-folder-thumbnails:::{PLUGIN_DESCRIPTION}"]
+
+    def get_background_items(self, window: Any, _current_folder: Any):
+        """Add persistent thumbnail options to Nemo's background menu."""
+
+        return (self._options_menu(window),)
+
+    def get_file_items(self, window: Any, files: list[Any]):
+        """Make the same options available when one folder is selected."""
+
+        if len(files) != 1 or not files[0].is_directory():
+            return None
+        return (self._options_menu(window),)
+
+    def _options_menu(self, window: Any) -> Nemo.MenuItem:
+        """Build a submenu whose labels make each global toggle state explicit."""
+
+        self._sync_shared_config()
+        submenu = Nemo.Menu()
+        options = (
+            (
+                "allow_remote_folders",
+                "Generate on remote folders",
+                "Allow thumbnail scans over SFTP and other remote mounts",
+            ),
+            (
+                "use_child_folder_media",
+                "Use child media for empty folders",
+                "Use media from child folders only when a parent has none",
+            ),
+        )
+        for option, label, tip in options:
+            enabled = getattr(self._config, option)
+            item = Nemo.MenuItem(
+                name=f"NemoFolderThumbnails::{option}",
+                label=f"{label}: {'On' if enabled else 'Off'}",
+                tip=tip,
+                icon="object-select-symbolic" if enabled else "",
+            )
+            item.connect("activate", self._toggle_option, option, window)
+            submenu.append_item(item)
+
+        top_item = Nemo.MenuItem(
+            name="NemoFolderThumbnails::options",
+            label="Folder Thumbnail Options",
+            tip="Configure automatic folder-cover thumbnails",
+            icon="folder-pictures-symbolic",
+        )
+        top_item.set_submenu(submenu)
+        return top_item
+
+    def _toggle_option(
+        self, _item: Nemo.MenuItem, option: str, window: Any
+    ) -> None:
+        """Persist one option and immediately re-evaluate the visible listing."""
+
+        global _SHARED_CONFIG, _SHARED_CONFIG_REVISION
+        self._sync_shared_config()
+        try:
+            updated_config = save_config_options(
+                {option: not getattr(self._config, option)}
+            )
+        except (OSError, ValueError) as error:
+            LOGGER.warning("Could not save thumbnail option %s: %s", option, error)
+            self._show_settings_error(window, error)
+            return
+
+        _SHARED_CONFIG = updated_config
+        _SHARED_CONFIG_REVISION += 1
+        self._sync_shared_config()
+        self._last_checked.clear()
+        self._suppress_until.clear()
+        self.emit_items_updated_signal()
+        try:
+            window.emit("reload")
+        except (AttributeError, TypeError, RuntimeError) as error:
+            LOGGER.warning("Could not refresh Nemo after changing options: %s", error)
+
+    @staticmethod
+    def _show_settings_error(window: Any, error: Exception) -> None:
+        """Show persistence errors because a failed menu toggle is otherwise silent."""
+
+        dialog = Gtk.MessageDialog(
+            transient_for=window if isinstance(window, Gtk.Window) else None,
+            flags=Gtk.DialogFlags.DESTROY_WITH_PARENT,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.CLOSE,
+            text="Could not save folder thumbnail options",
+        )
+        dialog.format_secondary_text(str(error))
+        dialog.connect("response", lambda current, _response: current.destroy())
+        dialog.show()
+
+    def _sync_shared_config(self) -> None:
+        """Adopt menu changes even if Nemo created separate provider objects."""
+
+        if (
+            _SHARED_CONFIG is None
+            or self._config_revision == _SHARED_CONFIG_REVISION
+        ):
+            return
+        old_minimum_zoom = self._config.minimum_zoom_level
+        self._config = _SHARED_CONFIG
+        self._config_revision = _SHARED_CONFIG_REVISION
+        if self._config.minimum_zoom_level != old_minimum_zoom:
+            self._policy = NemoViewPolicy(self._config.minimum_zoom_level)
+
+        # Queued jobs have not started and can be replaced immediately. Running
+        # jobs carry their config revision and are ignored when they complete.
+        for folder, _uri, _revision in self._queue:
+            self._pending.discard(folder)
+            self._batch_folders.discard(folder)
+        self._queue.clear()
 
     def get_widget(self, uri: str, window: Any):
         """Remember which Nemo window owns a location without showing UI.
@@ -164,7 +286,17 @@ class FolderThumbnailExtension(
 
         if not file_info.is_directory() or file_info.is_gone():
             return
+        self._sync_shared_config()
         location = file_info.get_location()
+        if not location:
+            return
+        current_icon = _get_custom_icon(location)
+        if not location.is_native() and not self._config.allow_remote_folders:
+            LOGGER.debug("remote thumbnails disabled for %s", location.get_uri())
+            if owns_icon(current_icon, self._config.cache_dir):
+                if _set_custom_icon(location, None):
+                    self._refresh_file_info(file_info.get_uri())
+            return
         path_string = location.get_path() if location else None
         if not path_string:
             return
@@ -172,12 +304,11 @@ class FolderThumbnailExtension(
         folder = Path(path_string)
         parent = folder.parent
         state = self._policy.state_for(parent)
-        current_icon = _get_custom_icon(folder)
 
         if not state.active:
             LOGGER.debug("inactive view for %s: %s", folder, state)
             if owns_icon(current_icon, self._config.cache_dir):
-                if _set_custom_icon(folder, None):
+                if _set_custom_icon(location, None):
                     self._refresh_file_info(file_info.get_uri())
             return
 
@@ -202,14 +333,14 @@ class FolderThumbnailExtension(
         if self._drain_source:
             GLib.source_remove(self._drain_source)
             self._drain_source = None
-        self._queue.append((folder, file_info.get_uri()))
+        self._queue.append((folder, file_info.get_uri(), self._config_revision))
         self._start_workers()
 
     def _start_workers(self) -> None:
         """Fill available worker slots without blocking Nemo's GTK main loop."""
 
         while self._queue and len(self._running) < self._config.workers:
-            folder, uri = self._queue.popleft()
+            folder, uri, config_revision = self._queue.popleft()
             if not self._policy.state_for(folder.parent).active:
                 self._pending.discard(folder)
                 continue
@@ -228,7 +359,7 @@ class FolderThumbnailExtension(
                 None,
                 None,
                 self._worker_finished,
-                (folder, uri),
+                (folder, uri, config_revision),
             )
         self._schedule_drained_refresh()
 
@@ -278,11 +409,11 @@ class FolderThumbnailExtension(
         self,
         process: Gio.Subprocess,
         async_result: Gio.AsyncResult,
-        context: tuple[Path, str],
+        context: tuple[Path, str, int],
     ) -> None:
         """Handle worker completion on GLib's main loop and start the next job."""
 
-        folder, uri = context
+        folder, uri, config_revision = context
         running = self._running.pop(folder, None)
         if running and running[1]:
             GLib.source_remove(running[1])
@@ -293,6 +424,13 @@ class FolderThumbnailExtension(
                 raise RuntimeError(
                     f"thumbnail worker exited with {process.get_exit_status()}: {details}"
                 )
+            if config_revision != _SHARED_CONFIG_REVISION:
+                LOGGER.debug("discarding stale worker result for %s", folder)
+                self._pending.discard(folder)
+                self._batch_folders.discard(folder)
+                self._last_checked.pop(folder, None)
+                self._refresh_file_info(uri)
+                return
             outcome = self._parse_worker_output(stdout or "")
             LOGGER.debug("worker completed %s: %s", folder, outcome)
             self._apply_outcome(folder, uri, outcome)
@@ -319,7 +457,8 @@ class FolderThumbnailExtension(
         self._pending.discard(folder)
         self._last_checked[folder] = time.monotonic()
 
-        current_icon = _get_custom_icon(folder)
+        target = Gio.File.new_for_uri(uri)
+        current_icon = _get_custom_icon(target)
         current_is_ours = owns_icon(current_icon, self._config.cache_dir)
         if current_icon and not current_is_ours:
             LOGGER.debug("manual icon appeared while processing %s", folder)
@@ -328,7 +467,7 @@ class FolderThumbnailExtension(
         # Re-check after background work in case the user changed view meanwhile.
         if not self._policy.state_for(folder.parent).active:
             LOGGER.debug("view became inactive before applying %s", folder)
-            if current_is_ours and _set_custom_icon(folder, None):
+            if current_is_ours and _set_custom_icon(target, None):
                 self._dirty_parents.add(folder.parent)
             return GLib.SOURCE_REMOVE
 
@@ -344,7 +483,7 @@ class FolderThumbnailExtension(
                 LOGGER.debug("icon already current for %s", folder)
             return GLib.SOURCE_REMOVE
         if desired_uri or current_is_ours:
-            if _set_custom_icon(folder, desired_uri):
+            if _set_custom_icon(target, desired_uri):
                 LOGGER.debug("applied %s to %s", desired_uri, folder)
                 self._dirty_parents.add(folder.parent)
         return GLib.SOURCE_REMOVE

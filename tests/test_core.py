@@ -17,6 +17,7 @@ from nemo_folder_thumbnails.core import (
     discover_media,
     ensure_folder_thumbnail,
     owns_icon,
+    save_config_options,
 )
 from nemo_folder_thumbnails.view_policy import resolve_view_state
 
@@ -85,6 +86,49 @@ class ThumbnailTests(unittest.TestCase):
         paths = {candidate.path for candidate in candidates}
         self.assertIn(nested_image, paths)
         self.assertNotIn(too_deep / "ignored.jpg", paths)
+
+    def test_direct_media_does_not_mix_with_child_media(self) -> None:
+        direct_image = self.image("direct.jpg", (1, 2, 3))
+        child = self.folder / "child"
+        child.mkdir()
+        Image.new("RGB", (100, 100), (3, 2, 1)).save(child / "child.jpg")
+
+        candidates, _ = discover_media(self.folder, self.config)
+
+        self.assertEqual({direct_image}, {candidate.path for candidate in candidates})
+
+    def test_child_media_fallback_can_be_disabled(self) -> None:
+        child = self.folder / "child"
+        child.mkdir()
+        Image.new("RGB", (100, 100), (3, 2, 1)).save(child / "child.jpg")
+        config = Config(
+            cache_dir=self.root / "cache",
+            icon_size=256,
+            use_child_folder_media=False,
+        )
+
+        candidates, directories = discover_media(self.folder, config)
+
+        self.assertEqual([], candidates)
+        self.assertEqual(["."], [entry["name"] for entry in directories])
+
+    def test_nearest_child_level_wins_over_deeper_media(self) -> None:
+        empty_child = self.folder / "empty-child"
+        grandchild = empty_child / "grandchild"
+        sibling = self.folder / "sibling"
+        grandchild.mkdir(parents=True)
+        sibling.mkdir()
+        deep_image = grandchild / "deep.jpg"
+        sibling_image = sibling / "near.jpg"
+        Image.new("RGB", (100, 100), (3, 2, 1)).save(deep_image)
+        Image.new("RGB", (100, 100), (1, 2, 3)).save(sibling_image)
+        config = Config(
+            cache_dir=self.root / "cache", icon_size=256, recursive_depth=2
+        )
+
+        candidates, _ = discover_media(self.folder, config)
+
+        self.assertEqual({sibling_image}, {candidate.path for candidate in candidates})
 
     def test_video_uses_matching_camera_thumbnail(self) -> None:
         video = self.folder / "GX010001.MP4"
@@ -181,6 +225,41 @@ class ViewPolicyTests(unittest.TestCase):
         )
         self.assertFalse(list_state.active)
         self.assertFalse(small_state.active)
+
+
+class ConfigTests(unittest.TestCase):
+    """Verify the user-facing toggles and their persisted representation."""
+
+    def test_remote_is_off_and_child_fallback_is_on_by_default(self) -> None:
+        config = Config()
+
+        self.assertFalse(config.allow_remote_folders)
+        self.assertTrue(config.use_child_folder_media)
+
+    def test_save_options_preserves_advanced_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = Path(temporary) / "config.json"
+            config_path.write_text('{"max_images": 2}\n', encoding="utf-8")
+
+            config = save_config_options(
+                {
+                    "allow_remote_folders": True,
+                    "use_child_folder_media": False,
+                },
+                config_path,
+            )
+            persisted = json.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(2, config.max_images)
+        self.assertTrue(config.allow_remote_folders)
+        self.assertFalse(config.use_child_folder_media)
+        self.assertEqual(2, persisted["max_images"])
+        self.assertTrue(persisted["allow_remote_folders"])
+        self.assertFalse(persisted["use_child_folder_media"])
+
+    def test_boolean_options_reject_string_values(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must be true or false"):
+            Config.from_mapping({"allow_remote_folders": "false"})
 
 
 if __name__ == "__main__":

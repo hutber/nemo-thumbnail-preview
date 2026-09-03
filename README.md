@@ -13,7 +13,7 @@ The extension works only in Nemo's large icon views. It leaves list, compact, an
 - Marks every video tile with a high-contrast play badge.
 - Renders the first page of PDFs with Poppler and marks each with a red `PDF` badge.
 - Prefers media named `cover`, `folder`, `front`, `poster`, `preview`, or `thumbnail`.
-- Searches the folder and one subfolder level by default.
+- Can use media from one child-folder level when a folder has no direct media.
 - Runs only for folders currently presented by Nemo.
 - Activates only at the configured icon-view zoom level.
 - Uses two isolated, asynchronous worker processes by default.
@@ -21,7 +21,7 @@ The extension works only in Nemo's large icon views. It leaves list, compact, an
 - Reloads the containing Nemo view only when the queue detects changed covers.
 - Caches generated PNGs and automatically detects relevant changes.
 - Never replaces a manually chosen custom icon.
-- Supports local filesystems and locally mounted network shares.
+- Supports remote SFTP and other GVfs folders through an opt-in toggle.
 - Includes a diagnostics and maintenance CLI.
 
 ### View behavior
@@ -101,7 +101,14 @@ nemo-folder-thumbnails doctor
 
 ## Usage
 
-There is no context-menu command to run. Open a containing folder in Nemo and select icon view at `large`, `larger`, or `largest` zoom. Covers are generated for the folders in that listing.
+There is no context-menu command needed to trigger generation. Open a containing folder in Nemo and select icon view at `large`, `larger`, or `largest` zoom. Covers are generated for the folders in that listing.
+
+Right-click the background of any Nemo window, or right-click one folder, and open **Folder Thumbnail Options** to change either user-facing setting:
+
+- **Generate on remote folders** is **Off** by default. Turn it on to scan SFTP and other remote GVfs locations already connected in Nemo.
+- **Use child media for empty folders** is **On** by default. When enabled, a folder with no direct media can use media from its children; direct media is never mixed with child media.
+
+Changing either option is saved immediately and reloads the current Nemo view. The settings are global, not specific to the folder where the menu was opened.
 
 The first visit may take several seconds on a NAS or in a folder with many entries. Each later visit rechecks the visible folders, but normally produces fast cache hits. When a queue detects one or more changed covers, the extension reloads each affected Nemo window once after the queue drains. An unchanged queue does not reload the view.
 
@@ -151,7 +158,9 @@ cp config.example.json "${XDG_CONFIG_HOME:-$HOME/.config}/nemo-folder-thumbnails
 | `icon_size` | `512` | Width and height of generated PNGs. |
 | `max_images` | `4` | Maximum images in one montage. |
 | `max_scan_entries` | `5000` | Maximum directory entries inspected for one visible folder. |
-| `recursive_depth` | `1` | Subfolder levels searched; `0` means immediate files only. |
+| `recursive_depth` | `1` | Child levels searched when child-media fallback is enabled; `0` means direct files only. |
+| `allow_remote_folders` | `false` | Generate covers on SFTP and other non-native GVfs folders. Also togglable inside Nemo. |
+| `use_child_folder_media` | `true` | For a folder without direct media, fall back to media in child folders. Also togglable inside Nemo. |
 | `minimum_zoom_level` | `4` | Smallest Nemo icon zoom that enables covers. |
 | `workers` | `2` | Maximum simultaneous renderer processes. |
 | `video_seek_seconds` | `5.0` | Preferred timestamp for FFmpeg frame extraction. |
@@ -273,7 +282,7 @@ The terminal will show folders entering the queue, worker results, view-policy d
 
 ### Covers take time on a network share
 
-The entry scan and source reads still depend on the mounted filesystem. Reduce `max_scan_entries` or `recursive_depth` for very large or slow shares. Once generated, unchanged folders use local cached PNGs.
+Remote folders are skipped unless **Folder Thumbnail Options → Generate on remote folders** is enabled. When enabled, entry scans and source reads still depend on the mounted filesystem. Reduce `max_scan_entries` or `recursive_depth` for very large or slow shares. Once generated, unchanged folders use local cached PNGs.
 
 ## Development
 

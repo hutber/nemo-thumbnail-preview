@@ -85,6 +85,8 @@ class Config:
     max_images: int = 4
     max_scan_entries: int = 5000
     recursive_depth: int = 1
+    allow_remote_folders: bool = False
+    use_child_folder_media: bool = True
     minimum_zoom_level: int = 4
     workers: int = 2
     video_seek_seconds: float = 5.0
@@ -120,6 +122,9 @@ class Config:
             clean["minimum_zoom_level"] = min(6, max(0, int(clean["minimum_zoom_level"])))
         if "recursive_depth" in clean:
             clean["recursive_depth"] = min(5, max(0, int(clean["recursive_depth"])))
+        for key in ("allow_remote_folders", "use_child_folder_media"):
+            if key in clean and not isinstance(clean[key], bool):
+                raise ValueError(f"{key} must be true or false")
         if "video_seek_seconds" in clean:
             clean["video_seek_seconds"] = max(0.0, float(clean["video_seek_seconds"]))
         for key in ("extensions", "video_extensions", "pdf_extensions"):
@@ -211,6 +216,39 @@ def load_config(path: Path | None = None) -> Config:
     return Config.from_mapping(values)
 
 
+def save_config_options(
+    options: dict[str, bool], path: Path | None = None
+) -> Config:
+    """Persist user-facing boolean options without replacing other settings."""
+
+    supported = {"allow_remote_folders", "use_child_folder_media"}
+    unknown = set(options) - supported
+    if unknown:
+        raise ValueError(f"Unsupported option(s): {', '.join(sorted(unknown))}")
+    if any(not isinstance(value, bool) for value in options.values()):
+        raise ValueError("Configuration options must be true or false")
+
+    configured_path = os.environ.get("NEMO_FOLDER_THUMBNAILS_CONFIG")
+    config_path = (
+        Path(configured_path).expanduser()
+        if configured_path
+        else (path or default_config_path())
+    )
+    values: dict[str, Any] = {}
+    if config_path.exists():
+        with config_path.open("r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Configuration must be a JSON object: {config_path}")
+        values.update(loaded)
+    values.update(options)
+
+    # Validate the merged file before replacing the user's configuration.
+    config = Config.from_mapping(values)
+    _atomic_write_json(config_path, values)
+    return config
+
+
 def cache_key(folder: Path) -> str:
     """Create a filesystem-safe cache key without exposing the source path."""
 
@@ -295,9 +333,9 @@ def discover_media(
 ) -> tuple[list[MediaCandidate], list[dict[str, Any]]]:
     """Find bounded-depth media candidates and directory cache fingerprints.
 
-    The breadth-first queue makes direct child media win over deeper media.
-    Both depth and entry count are capped so a large NAS tree cannot turn one
-    visible folder into an unbounded scan.
+    Direct media always belongs to the folder itself.  When configured, child
+    media is used only as a fallback for folders with no direct media.  The
+    breadth-first queue, depth, and entry caps keep large trees bounded.
     """
 
     allowed_images = frozenset(extension.casefold() for extension in config.extensions)
@@ -313,9 +351,12 @@ def discover_media(
     directory_states: list[dict[str, Any]] = []
     directories: deque[tuple[Path, int]] = deque([(folder, 0)])
     scanned_entries = 0
+    media_depth: int | None = None
 
     while directories and scanned_entries < config.max_scan_entries:
         current, depth = directories.popleft()
+        if media_depth is not None and depth > media_depth:
+            continue
         try:
             directory_stat = current.stat()
             with os.scandir(current) as iterator:
@@ -333,6 +374,8 @@ def discover_media(
             {"name": relative_directory, "mtime_ns": directory_stat.st_mtime_ns}
         )
 
+        child_directories: list[Path] = []
+        entries_before_directory = len(entries)
         for entry in children:
             if scanned_entries >= config.max_scan_entries:
                 break
@@ -342,7 +385,7 @@ def discover_media(
             try:
                 if entry.is_dir(follow_symlinks=False):
                     if depth < config.recursive_depth:
-                        directories.append((Path(entry.path), depth + 1))
+                        child_directories.append(Path(entry.path))
                     continue
                 if not entry.is_file(follow_symlinks=False):
                     continue
@@ -381,6 +424,19 @@ def discover_media(
                     named_cover=path.stem.casefold() in cover_order,
                 )
             )
+
+        # Child folders are a fallback, not additional montage sources.  Once
+        # any supported media exists at a level, do not descend beneath it.
+        found_media_here = len(entries) > entries_before_directory
+        if found_media_here and media_depth is None:
+            media_depth = depth
+        if (
+            config.use_child_folder_media
+            and not found_media_here
+            and media_depth is None
+            and depth < config.recursive_depth
+        ):
+            directories.extend((child, depth + 1) for child in child_directories)
 
     # Attach camera-generated preview files to their videos without adding a
     # duplicate montage tile for the .THM file itself.
@@ -875,6 +931,7 @@ def ensure_folder_thumbnail(folder: Path, config: Config) -> ThumbnailOutcome:
         "icon_size": config.icon_size,
         "max_images": config.max_images,
         "recursive_depth": config.recursive_depth,
+        "use_child_folder_media": config.use_child_folder_media,
         "candidates": [candidate.fingerprint(folder) for candidate in candidates],
     }
 

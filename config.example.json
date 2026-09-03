@@ -3,6 +3,8 @@
   "max_images": 4,
   "max_scan_entries": 5000,
   "recursive_depth": 1,
+  "allow_remote_folders": false,
+  "use_child_folder_media": true,
   "workers": 2,
   "video_seek_seconds": 5.0,
   "video_timeout_seconds": 30,
